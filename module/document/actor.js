@@ -874,19 +874,15 @@ export class DX3rdActor extends Actor {
     // 현재 선택된 타겟들 가져오기
     const selectedTargets = Array.from(game.user.targets || []);
 
-    // key가 일치하는 아이템을 찾아서 item으로 정의
-    let item = this.items.get(diceOptions.key);
-    if (item) {
-      // hatred 상태 이상 시 조건 확인
-      if (this.system.conditions.hatred?.active && item.system.attacRoll !== "-") {
-        const hatredTarget = this.system.conditions.hatred.target;
+    // Attack rolls carry an attack payload, including weapon and ad-hoc combo rolls.
+    const isAttack = Boolean(diceOptions.attack && diceOptions.attack.type !== "-");
+    if (isAttack && this.system.conditions.hatred?.active) {
+      const hatredTarget = this.system.conditions.hatred.target;
+      const isHatredMatched = selectedTargets.some(target => target.actor?.name === hatredTarget);
 
-        const isHatredMatched = selectedTargets.some(target => target.actor?.name === hatredTarget);
-
-        if (!isHatredMatched) {
-          ui.notifications.info(`You must attck hatred target(${hatredTarget}) while in hatred.`);
-          return;  // 조건이 만족되면 기능 실행 중단
-        }
+      if (!isHatredMatched) {
+        ui.notifications.info(`You must attack hatred target(${hatredTarget}) while in hatred.`);
+        return;
       }
     }
 
@@ -956,9 +952,9 @@ export class DX3rdActor extends Actor {
     };
 
     let deleteHatred = async () => {
-      if (this.system.conditions.hatred?.active) {
-        const effect = this.effects.find(e => e.data.flags?.dx3rd?.statusId === "hatred");
-        await effect.delete();
+      if (isAttack && this.system.conditions.hatred?.active) {
+        const effect = this.effects.find(e => (e.flags ?? e.data?.flags)?.dx3rd?.statusId === "hatred");
+        if (effect) await effect.delete();
       }
     };
 
@@ -967,8 +963,8 @@ export class DX3rdActor extends Actor {
       major: {
         icon: '<i class="fas fa-check"></i>',
         label: game.i18n.localize("DX3rd.Major"),
-        callback: () => {
-          deleteHatred();
+        callback: async () => {
+          await deleteHatred();
           updateOptions(); // 수정된 값을 diceOptions에 반영
           diceOptions["rollType"] = "major";
           this._onRollDice(title, diceOptions); // 반영된 값으로 주사위 굴림
@@ -977,8 +973,8 @@ export class DX3rdActor extends Actor {
       reaction: {
         icon: '<i class="fas fa-check"></i>',
         label: game.i18n.localize("DX3rd.Reaction"),
-        callback: () => {
-          deleteHatred();
+        callback: async () => {
+          await deleteHatred();
           updateOptions(); // 수정된 값을 diceOptions에 반영
           diceOptions["rollType"] = "reaction";
           this._onRollDice(title, diceOptions); // 반영된 값으로 주사위 굴림
@@ -987,8 +983,8 @@ export class DX3rdActor extends Actor {
       dodge: {
         icon: '<i class="fas fa-check"></i>',
         label: game.i18n.localize("DX3rd.Dodge"),
-        callback: () => {
-          deleteHatred();
+        callback: async () => {
+          await deleteHatred();
           updateOptions(); // 수정된 값을 diceOptions에 반영
           diceOptions["rollType"] = "dodge";
           this._onRollDice(title, diceOptions); // 반영된 값으로 주사위 굴림
@@ -1001,8 +997,8 @@ export class DX3rdActor extends Actor {
         major: {
           icon: '<i class="fas fa-check"></i>',
           label: game.i18n.localize("DX3rd.Roll"),
-          callback: () => {
-            deleteHatred();
+          callback: async () => {
+            await deleteHatred();
             updateOptions(); // 수정된 값을 diceOptions에 반영
             this._onRollDice(title, diceOptions); // 반영된 값으로 주사위 굴림
           },
