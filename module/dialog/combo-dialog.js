@@ -83,22 +83,29 @@ export class ComboDialog extends Dialog {
     let encroachStr = [];
     let encroach = 0;
 
-    await $(".active-effect").each(async (i, val) => {
-      if ($(val).is(":checked")) {
-        let effect = this.actor.items.get(val.dataset.id);
-        effectList.push(effect);
-        
-        if ( Number.isNaN(Number(effect.system.encroach.value)) )
-          encroachStr.push(effect.system.encroach.value);
-        else
-          encroach += Number(effect.system.encroach.value);
+    // Capture form values before awaiting updates; the dialog may close.
+    const form = this.element;
+    const selectedEffects = form.find(".active-effect:checked").toArray();
+    const skill = form.find("#skill").val();
+    const base = form.find("#base").val();
+    const rollType = form.find("#roll").val();
+    const attackRoll = form.find("#attackRoll").val();
 
-        let updates = {};
-        if (effect.system.active.disable != 'notCheck')
-            updates["system.active.state"] = true;
-        await effect.update(updates);
-      }
-    });
+    // jQuery.each does not await async callbacks.
+    for (const val of selectedEffects) {
+      let effect = this.actor.items.get(val.dataset.id);
+      effectList.push(effect);
+      
+      if ( Number.isNaN(Number(effect.system.encroach.value)) )
+        encroachStr.push(effect.system.encroach.value);
+      else
+        encroach += Number(effect.system.encroach.value);
+
+      let updates = {};
+      if (effect.system.active.disable != 'notCheck')
+          updates["system.active.state"] = true;
+      await effect.update(updates);
+    }
 
     if (encroachStr.length > 0)
         encroach += "+" + encroachStr.join("+");
@@ -107,7 +114,7 @@ export class ComboDialog extends Dialog {
       if (!effect.system.getTarget) {
         const macro = game.macros.contents.find(m => (m.name === effect.system.macro));
         if (macro != undefined)
-            macro.execute();
+            await macro.execute();
         else if (effect.system.macro != "")
             new Dialog({
                 title: "macro",
@@ -119,12 +126,6 @@ export class ComboDialog extends Dialog {
     }
 
     Hooks.call("setActorCost", this.actor, key, "encroachment", encroach);
-
-
-    let skill = $("#skill").val();
-    let base = $("#base").val();
-    let rollType = $("#roll").val();
-    let attackRoll = $("#attackRoll").val();
 
 
     let content = `<button class="chat-btn toggle-btn" data-style="effect-list">${game.i18n.localize("DX3rd.Effect")}</button>
@@ -209,7 +210,7 @@ export class ComboDialog extends Dialog {
                 for (let e of macroList) {
                   const macro = game.macros.contents.find(m => (m.name === e.system.macro));
                   if (macro != undefined)
-                      macro.execute();
+                      await macro.execute();
                   else if (e.system.macro != "")
                       new Dialog({
                           title: "macro",
