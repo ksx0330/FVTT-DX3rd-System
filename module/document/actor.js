@@ -872,7 +872,7 @@ export class DX3rdActor extends Actor {
     Object.assign(diceOptions, { dice, critical, add });
 
     // 현재 선택된 타겟들 가져오기
-    const selectedTargets = Array.from(game.user.targets || []);
+    const selectedTargets = diceOptions.actionTargets ?? Array.from(game.user.targets || []);
 
     // Attack rolls carry an attack payload, including weapon and ad-hoc combo rolls.
     const isAttack = Boolean(diceOptions.attack && diceOptions.attack.type !== "-");
@@ -882,13 +882,14 @@ export class DX3rdActor extends Actor {
 
       if (!isHatredMatched) {
         ui.notifications.info(`You must attack hatred target(${hatredTarget}) while in hatred.`);
+        diceOptions.action?.cancel();
         return;
       }
     }
 
     // attack 타입의 값을 처리할 때 add를 제대로 반영
     if (diceOptions.attack && "attack" in diceOptions) {
-      diceOptions.add += Number(this.system.attributes.add[diceOptions.attack.type]); // 추가 보정치 반영
+      diceOptions.add += Number(this.system.attributes.add[diceOptions.attack.type] ?? 0); // 추가 보정치 반영
     }
 
     // 다이얼로그 내용 생성
@@ -934,21 +935,35 @@ export class DX3rdActor extends Actor {
               `;
     }
 
-    // updateOptions 함수에서 다이얼로그 입력값을 diceOptions에 반영
-    let updateOptions = () => {
-      // NaN 처리 및 값 반영
-      diceOptions.dice = readNumber($("#roll-dice").val(), diceOptions.dice, validDice);
-      diceOptions.critical = readNumber($("#roll-critical").val(), diceOptions.critical, validCritical);
-      diceOptions.add = readNumber($("#roll-add").val(), diceOptions.add);
-
-      diceOptions.fearChecked = $("#fear").is(":checked");  // fear 체크 상태 저장
-      if (diceOptions.fearChecked) {
-        diceOptions.dice -= 2;  // fear 체크 시 주사위 -2 적용
-      }
-
-      if ($("#distaste").is(":checked")) {
-        diceOptions.add -= 10;
-      }
+    const preview = { dice: diceOptions.dice, critical: diceOptions.critical, add: diceOptions.add };
+    const confirmRoll = async (html, rollType) => {
+      // Form values must be captured before the first async operation.
+      const input = {
+        dice: readNumber(html.find("#roll-dice").val(), preview.dice, validDice),
+        critical: readNumber(html.find("#roll-critical").val(), preview.critical, validCritical),
+        add: readNumber(html.find("#roll-add").val(), preview.add)
+      };
+      const fear = html.find("#fear").is(":checked");
+      const distaste = html.find("#distaste").is(":checked");
+      diceOptions.rollType = rollType;
+      const perform = async () => {
+        // Freshly activated effects affect the current roll; explicit edits override defaults.
+        if (diceOptions.action) {
+          const defaults = this._getDiceData(diceOptions);
+          if (isAttack) defaults.add += Number(this.system.attributes.add[diceOptions.attack.type] ?? 0);
+          for (const key of ["dice", "critical", "add"]) {
+            if (input[key] === preview[key]) input[key] = defaults[key];
+          }
+        }
+        Object.assign(diceOptions, input);
+        diceOptions.fearChecked = fear;
+        if (fear) diceOptions.dice = Math.max(0, diceOptions.dice - 2);
+        if (distaste) diceOptions.add -= 10;
+        await deleteHatred();
+        await this._onRollDice(title, diceOptions);
+      };
+      if (diceOptions.action) return diceOptions.action.confirm(perform);
+      return perform();
     };
 
     let deleteHatred = async () => {
@@ -958,60 +973,25 @@ export class DX3rdActor extends Actor {
       }
     };
 
-    // 버튼 생성
-    let buttons = {
-      major: {
-        icon: '<i class="fas fa-check"></i>',
-        label: game.i18n.localize("DX3rd.Major"),
-        callback: async () => {
-          await deleteHatred();
-          updateOptions(); // 수정된 값을 diceOptions에 반영
-          diceOptions["rollType"] = "major";
-          this._onRollDice(title, diceOptions); // 반영된 값으로 주사위 굴림
-        },
-      },
-      reaction: {
-        icon: '<i class="fas fa-check"></i>',
-        label: game.i18n.localize("DX3rd.Reaction"),
-        callback: async () => {
-          await deleteHatred();
-          updateOptions(); // 수정된 값을 diceOptions에 반영
-          diceOptions["rollType"] = "reaction";
-          this._onRollDice(title, diceOptions); // 반영된 값으로 주사위 굴림
-        },
-      },
-      dodge: {
-        icon: '<i class="fas fa-check"></i>',
-        label: game.i18n.localize("DX3rd.Dodge"),
-        callback: async () => {
-          await deleteHatred();
-          updateOptions(); // 수정된 값을 diceOptions에 반영
-          diceOptions["rollType"] = "dodge";
-          this._onRollDice(title, diceOptions); // 반영된 값으로 주사위 굴림
-        },
-      },
-    };
+    const button = (label, rollType) => ({
+      icon: '<i class="fas fa-check"></i>',
+      label: game.i18n.localize(label),
+      callback: html => confirmRoll(html, rollType)
+    });
+    const buttons = "rollType" in diceOptions
+      ? { major: button("DX3rd.Roll", diceOptions.rollType) }
+      : { major: button("DX3rd.Major", "major"), reaction: button("DX3rd.Reaction", "reaction"), dodge: button("DX3rd.Dodge", "dodge") };
 
-    if ("rollType" in diceOptions) {
-      buttons = {
-        major: {
-          icon: '<i class="fas fa-check"></i>',
-          label: game.i18n.localize("DX3rd.Roll"),
-          callback: async () => {
-            await deleteHatred();
-            updateOptions(); // 수정된 값을 diceOptions에 반영
-            this._onRollDice(title, diceOptions); // 반영된 값으로 주사위 굴림
-          },
-        }
-      };
+    if (diceOptions.action) {
+      content += "<p>Effect bonuses are recalculated on confirmation. Edited values override the defaults. / 確定時に効果の補正を再計算します。変更した数値は手入力を優先します。</p>";
+      buttons.cancel = { label: "Cancel", callback: () => diceOptions.action.cancel() };
     }
-
-    // 다이얼로그 렌더링
     new Dialog({
       title: game.i18n.localize("DX3rd.RollType"),
-      content: content,
-      buttons: buttons,
+      content,
+      buttons,
       default: "major",
+      close: () => diceOptions.action?.cancel()
     }).render(true);
   }
 
@@ -1124,19 +1104,26 @@ export class DX3rdActor extends Actor {
         confirm: {
           icon: '<i class="fas fa-check"></i>',
           label: "Confirm",
-          callback: async () => {
+          callback: async html => {
             let addDice =
-              $("#append-dice").val() != ""
-                ? Number($("#append-dice").val())
+              html.find("#append-dice").val() != ""
+                ? Number(html.find("#append-dice").val())
                 : 0;
             let addResult =
-              $("#append-add").val() != "" ? Number($("#append-add").val()) : 0;
+              html.find("#append-add").val() != "" ? Number(html.find("#append-add").val()) : 0;
             let eibonDice = Math.max(1, Math.ceil(cthulhu / 4));
 
             // eibon 및 angel 체크박스 상태 확인
-            let isEibonChecked = $("#eibon").is(":checked");
-            let isAngelChecked = $("#angel").is(":checked");
+            let isEibonChecked = html.find("#eibon").is(":checked");
+            let isAngelChecked = html.find("#angel").is(":checked");
 
+            const perform = async () => {
+            if (diceOptions.action) {
+              castingDice = Math.floor((this.system.attributes.mind.value + this.system.attributes.skills.will.value) / 2);
+              if (addDice === appendDice) addDice = Number(this.system.attributes.casting_dice.value) + Number(this.system.attributes.sublimation_casting_dice?.value ?? 0);
+              if (addResult === appendAdd) addResult = this.system.attributes.casting_add.value;
+              eibonDice = Math.max(1, Math.ceil(this.system.attributes.skills.cthulhu.value / 4));
+            }
             // 기본 주사위 계산
             let totalDice = castingDice + addDice;
             let formula = `${totalDice}d10 + ${addResult}`;
@@ -1213,9 +1200,14 @@ export class DX3rdActor extends Actor {
             await this.update({
               "system.attributes.sublimation_casting_dice.value": 0
             });
+            };
+            if (diceOptions.action) return diceOptions.action.confirm(perform);
+            return perform();
           },
         },
+        ...(diceOptions.action ? { cancel: { label: "Cancel", callback: () => diceOptions.action.cancel() } } : {})
       },
+      close: () => diceOptions.action?.cancel(),
       default: "confirm",
     }).render(true);
 

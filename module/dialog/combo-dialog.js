@@ -1,5 +1,6 @@
 
 import { WeaponDialog } from "./weapon-dialog.js";
+import { ActionCost } from "../action-cost.js";
 
 export class ComboDialog extends Dialog {
 
@@ -75,59 +76,28 @@ export class ComboDialog extends Dialog {
   }
 
   async _onSubmit() {
-    let effectList = [];
-    let macroList = [];
-    let applied = {};
-    let key = this.id;
-    
-    let encroachStr = [];
-    let encroach = 0;
-
-    // Capture form values before awaiting updates; the dialog may close.
     const form = this.element;
-    const selectedEffects = form.find(".active-effect:checked").toArray();
+    const effectList = form.find(".active-effect:checked").toArray().map(val => this.actor.items.get(val.dataset.id));
     const skill = form.find("#skill").val();
     const base = form.find("#base").val();
     const rollType = form.find("#roll").val();
     const attackRoll = form.find("#attackRoll").val();
-
-    // jQuery.each does not await async callbacks.
-    for (const val of selectedEffects) {
-      let effect = this.actor.items.get(val.dataset.id);
-      effectList.push(effect);
-      
-      if ( Number.isNaN(Number(effect.system.encroach.value)) )
-        encroachStr.push(effect.system.encroach.value);
-      else
-        encroach += Number(effect.system.encroach.value);
-
-      let updates = {};
-      if (effect.system.active.disable != 'notCheck')
-          updates["system.active.state"] = true;
-      await effect.update(updates);
+    try { ActionCost.assertAvailable(effectList); }
+    catch (error) { ui.notifications.warn(error.message); return; }
+    let encroach = 0;
+    const encroachStr = [];
+    for (const effect of effectList) {
+      const value = effect.system.encroach.value;
+      if (Number.isNaN(Number(value))) encroachStr.push(value);
+      else encroach += Number(value);
     }
+    if (encroachStr.length) encroach += "+" + encroachStr.join("+");
 
-    if (encroachStr.length > 0)
-        encroach += "+" + encroachStr.join("+");
-
-    for (let effect of effectList) {
-      if (!effect.system.getTarget) {
-        const macro = game.macros.contents.find(m => (m.name === effect.system.macro));
-        if (macro != undefined)
-            await macro.execute();
-        else if (effect.system.macro != "")
-            new Dialog({
-                title: "macro",
-                content: `Do not find this macro: ${effect.system.macro}`,
-                buttons: {}
-            }).render(true);
-      } else
-        macroList.push(effect);
-    }
-
-    Hooks.call("setActorCost", this.actor, key, "encroachment", encroach);
-
-
+    const runMacro = async (effect, target) => {
+      const macro = game.macros.contents.find(m => m.name === effect.system.macro);
+      if (macro) await macro.execute({ actor: this.actor, item: effect, target });
+      else if (effect.system.macro) ui.notifications.warn("Do not find this macro: " + effect.system.macro);
+    };
     let content = `<button class="chat-btn toggle-btn" data-style="effect-list">${game.i18n.localize("DX3rd.Effect")}</button>
       <div class="effect-list">`;
 
@@ -155,84 +125,50 @@ export class ComboDialog extends Dialog {
     }
     content += `</div>`;
 
-    const diceOptions = {
-      "key": key,
-      "rollType": rollType,
-      "base": base,
-      "skill": skill,
-      "content": content
+    const start = async (targets, applyTargets = true) => {
+      const action = ActionCost.create(this.actor, "encroachment", encroach, async () => {
+        ActionCost.assertAvailable(effectList);
+        for (const effect of effectList) {
+          const updates = {};
+          if (effect.system.active.disable !== "notCheck") updates["system.active.state"] = true;
+          if (effect.system.used?.disable !== undefined && effect.system.used.disable !== "notCheck") {
+            updates["system.used.state"] = Number(effect.system.used.state) + 1;
+          }
+          if (Object.keys(updates).length) await effect.update(updates);
+          if (!effect.system.getTarget) await runMacro(effect);
+        }
+        for (const token of (applyTargets ? targets : [])) {
+          for (const effect of effectList) {
+            if (effect.system.effect.disable !== "notCheck") await effect.applyTarget(token.actor);
+            if (effect.system.getTarget) await runMacro(effect, token.actor);
+          }
+        }
+      });
+      if (rollType === "-") return ActionCost.confirmWithoutRoll(action, this.chatTitle);
+      const diceOptions = { action, rollType, base, skill, content, actionTargets: targets };
+      if (attackRoll !== "-") {
+        new WeaponDialog(this.actor, async weaponData => {
+          diceOptions.attack = { value: weaponData.attack, type: attackRoll };
+          await this.actor.rollDice(this.chatTitle, diceOptions, this.append);
+        }).render(true);
+      } else await this.actor.rollDice(this.chatTitle, diceOptions, this.append);
     };
 
-    if (attackRoll != "-") {
-      let confirm = async (weaponData) => {
-        diceOptions["attack"] = {
-          "value": weaponData.attack,
-          "type": attackRoll
-        };
-
-        await this.actor.rollDice(this.chatTitle, diceOptions, this.append);
-      }
-
-      new WeaponDialog(this.actor, confirm).render(true);
-    } else
-      await this.actor.rollDice(this.chatTitle, diceOptions, this.append);
-
-
-    let getTarget = false;
-    let appliedList = [];
-    for (let e of effectList) {
-      if (e.system.effect.disable != "notCheck")
-        appliedList.push(e);
-      if (e.system.getTarget)
-        getTarget = true;
-    }
-
-    if (!getTarget)
-      Hooks.call("updateActorCost", this.actor, key, "target");
-    else {
-      new Dialog({
-        title: game.i18n.localize("DX3rd.SelectTarget"),
-        content: `
-          <h2><b>${game.i18n.localize("DX3rd.SelectTarget")}</b></h2>
-        `,
-        buttons: {
-          confirm: {
-            icon: '<i class="fas fa-check"></i>',
-            label: "Confirm",
-            callback: async () => {
-              let targets = game.user.targets;
-              for (let t of targets) {
-                let a = t.actor;
-
-                for (let e of appliedList)
-                  await e.applyTarget(a);
-
-                for (let e of macroList) {
-                  const macro = game.macros.contents.find(m => (m.name === e.system.macro));
-                  if (macro != undefined)
-                      await macro.execute();
-                  else if (e.system.macro != "")
-                      new Dialog({
-                          title: "macro",
-                          content: `Do not find this macro: ${e.system.macro}`,
-                          buttons: {}
-                      }).render(true);
-                }
-              }
-              Hooks.call("updateActorCost", this.actor, key, "target");
-            }
-          }
-        },
-        close: () => {
-          //Hooks.call("updateActorCost", this.actor, key, "target")
-        }
-      }, {top: 300, left: 20}).render(true);
-    }
-    
-
-
+    if (!effectList.some(effect => effect.system.getTarget)) return start(Array.from(game.user.targets || []), false);
+    new Dialog({
+      title: game.i18n.localize("DX3rd.SelectTarget"),
+      content: "<p>Select targets</p>",
+      buttons: {
+        confirm: { label: "Confirm", callback: async () => {
+          const targets = Array.from(game.user.targets || []);
+          if (!targets.length) { ui.notifications.warn(game.i18n.localize("DX3rd.SelectTarget")); return; }
+          await start(targets);
+        }},
+        cancel: { label: "Cancel" }
+      },
+      default: "cancel"
+    }).render(true);
   }
-
 
   /* -------------------------------------------- */
 

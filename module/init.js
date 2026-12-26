@@ -17,6 +17,7 @@ import { DX3rdRegisterHelpers } from "./handlebars.js";
 import { DisableHooks } from "./disable-hooks.js";
 import { SocketController } from "./socket.js";
 import { DX3rdCombat } from "./combat.js";
+import { ActionCost } from "./action-cost.js";
 
 /* -------------------------------------------- */
 /*  Foundry VTT Initialization                  */
@@ -222,49 +223,17 @@ Hooks.once("ready", async function () {
 });
 
 Hooks.on("setActorCost", (actor, key, type, cost) => {
-  game.DX3rd.itemUsage[key] = {
-    actor: actor,
-    type: type, // encroachment, hp
-    cost: cost,
-    target: false,
-    roll: false,
-  };
+  if (!ActionCost.register(actor, key, type, cost)) ui.notifications.warn("Action cost already pending");
 });
-
-Hooks.on("updateActorCost", async (actor, key, usage) => {
-  let itemUsage = game.DX3rd.itemUsage[key];
-  itemUsage[usage] = true;
-  if (itemUsage.target && itemUsage.roll) {
-    const last = Number(actor.system.attributes[itemUsage.type].value);
-    let cost = (itemUsage.type == "encroachment") ? last + itemUsage.cost : last - itemUsage.cost;
-
-    let chatData = {
-      speaker: ChatMessage.getSpeaker({ actor: actor }),
-    }
-
-    if (Number.isNumeric(itemUsage.cost))
-      chatData.content = `<div class="context-box">${actor.name}(${itemUsage.type}): ${last} -> ${cost} (${itemUsage.type != "hp" ? '+' : '-'}${itemUsage.cost})</div>`;
-    else {
-      let roll = new Roll(itemUsage.cost);
-      await roll.roll({ async: true });
-  
-      let rollData = await roll.render();
-  
-      cost = (itemUsage.type == "encroachment") ? last + roll.total : last - roll.total;
-      chatData.content = `
-        <div class="dx3rd-roll" data-actor-id=${actor.id}>
-          <h2 class="header"><div class="title">${actor.name}: ${last} -> ${cost} (${itemUsage.type != "hp" ? '+' : '-'}${roll.total})</div></h2>
-          ${rollData}
-        </div>
-      `;
-      chatData.type = CONST.CHAT_MESSAGE_TYPES.ROLL;
-      chatData.sound = CONFIG.sounds.dice;
-      chatData.roll = roll;
-    }
-  
-    await actor.update({ [`system.attributes.${itemUsage.type}.value`]: cost });
-    let rollMode = game.settings.get("core", "rollMode");
-    ChatMessage.create(chatData, { rollMode });
+Hooks.on("updateActorCost", (actor, key, usage) => {
+  ActionCost.notify(actor, key, usage);
+});
+Hooks.on("cancelActorCost", (actor, key) => {
+  const id = ActionCost.legacyKey(actor, key);
+  const entry = ActionCost.legacy.get(id);
+  if (entry?.action.state === "pending") {
+    entry.action.cancel();
+    ActionCost.legacy.delete(id);
   }
 });
 
@@ -470,50 +439,30 @@ async function chatListeners(html) {
 
     let targets = Array.from(game.user.targets || []);
     if (item.system.getTarget) {
-      if (targets.length > 0)
-        targeting(targets, actor);
-      else {
+      if (targets.length === 0) {
         ui.notifications.info(`${game.i18n.localize("DX3rd.SelectTarget")}`);
         return;
       }
     }
 
-    const runAction = async() => {
-      Hooks.call("setActorCost", actor, item.id, "encroachment", encroach);
-
-      usingEffect(item);
-      runningMacro(item.system.macro, actor, item);
-      if (item.system.effect.disable != "notCheck") {
-        for (let target of targets.map((t) => t.actor))
-          await item.applyTarget(target);
-      }
-  
-      Hooks.call("updateActorCost", actor, item.id, "target");
-      
-      if (rollType === "-")
-        Hooks.call("updateActorCost", actor, item.id, "roll");
-      else {
-        const diceOptions = {
-          key: item.id,
-          rollType: rollType,
-          base: base,
-          skill: skill,
-        };  
-  
-        if (attackRoll == "-") {
-          await actor.rollDice(item.name, diceOptions);
-        } else {
-          let confirm = async (weaponData) => {
-            diceOptions["attack"] = {
-              value: weaponData.attack,
-              type: item.system.attackRoll,
-            };
-            await actor.rollDice(item.name, diceOptions);
-          };
-          new WeaponDialog(actor, confirm).render(true);
+    const runAction = async () => {
+      const action = ActionCost.create(actor, "encroachment", encroach, async () => {
+        ActionCost.assertAvailable([item]);
+        if (item.system.getTarget) await targeting(targets, actor);
+        await usingEffect(item);
+        await runningMacro(item.system.macro, actor, item);
+        if (item.system.effect.disable !== "notCheck") {
+          for (const target of targets) await item.applyTarget(target.actor);
         }
-      }
-    }
+      });
+      if (rollType === "-") return ActionCost.confirmWithoutRoll(action, item.name);
+      const diceOptions = { action, rollType, base, skill, actionTargets: targets };
+      if (attackRoll === "-") return actor.rollDice(item.name, diceOptions);
+      new WeaponDialog(actor, async weaponData => {
+        diceOptions.attack = { value: weaponData.attack, type: attackRoll };
+        await actor.rollDice(item.name, diceOptions);
+      }).render(true);
+    };
 
     const hasStealthTarget = targets.some(target => target.actor?.system.conditions.stealth?.active);
 
@@ -592,6 +541,7 @@ async function chatListeners(html) {
       if (e === "-") continue;
 
       let effect = actor.items.get(e);
+      if (!effect) { ui.notifications.warn('Missing combo effect'); return; }
       let used = effect.system.used;
 
       if (used.disable !== "notCheck") {
@@ -607,78 +557,41 @@ async function chatListeners(html) {
 
     let targets = Array.from(game.user.targets || []);
     if (item.system.getTarget) {
-      if (targets.length > 0)
-        targeting(targets, actor);
-      else {
+      if (targets.length === 0) {
         ui.notifications.info(`${game.i18n.localize("DX3rd.SelectTarget")}`);
         return;
       }
     }
 
     const runAction = async () => {
-      // 효과와 매크로 실행
-      for (let e of effectItems) {
-        if (e === "-") continue;
-
-        let effect = actor.items.get(e);
-        if (effect.system.effect.disable != "notCheck") {
-          for (let target of targets.map((t) => t.actor))
-            await effect.applyTarget(target);
-        }
-
-        if (effect.system.macro !== "")
-          await runningMacro(effect.system.macro);
-
-        await usingEffect(effect);
-      }
-
-      Hooks.call("setActorCost", actor, item.id, "encroachment", encroach);
-
-      await usingEffect(item);
-      await runningMacro(item.system.macro, actor, item);
-
-      Hooks.call("updateActorCost", actor, item.id, "target");
-
-      if (rollType === "-")
-        Hooks.call("updateActorCost", actor, item.id, "roll");
-      else {
-        const diceOptions = {
-          key: item.id,
-          rollType: rollType,
-          base: base,
-          skill: skill,
-        };
-
-        if (attackRoll == "-") {
-          await actor.rollDice(item.name, diceOptions);
-        } else {
-          if (item.system.weaponSelect) {
-            let confirm = async (weaponData) => {
-              diceOptions["attack"] = {
-                value: weaponData.attack,
-                type: item.system.attackRoll,
-              };
-              await actor.rollDice(item.name, diceOptions);
-            };
-            new WeaponDialog(actor, confirm).render(true);
-
-          } else {
-            const weaponItems = Object.values(item.system.weaponItems);
-            let attack = await weaponItems.reduce(
-              (acc, v) => acc + v.system.attack,
-              0
-            );
-
-            diceOptions["attack"] = {
-              value: attack,
-              type: attackRoll,
-            };
-
-            await actor.rollDice(item.name, diceOptions);
+      const effects = effectItems.filter(id => id !== "-").map(id => actor.items.get(id));
+      const action = ActionCost.create(actor, "encroachment", encroach, async () => {
+        ActionCost.assertAvailable([...effects, item]);
+        if (item.system.getTarget) await targeting(targets, actor);
+        for (const effect of effects) {
+          if (effect.system.effect.disable !== "notCheck") {
+            for (const target of targets) await effect.applyTarget(target.actor);
           }
+          await runningMacro(effect.system.macro, actor, effect);
+          await usingEffect(effect);
         }
+        await usingEffect(item);
+        await runningMacro(item.system.macro, actor, item);
+      });
+      if (rollType === "-") return ActionCost.confirmWithoutRoll(action, item.name);
+      const diceOptions = { action, rollType, base, skill, actionTargets: targets };
+      if (attackRoll === "-") return actor.rollDice(item.name, diceOptions);
+      if (item.system.weaponSelect) {
+        new WeaponDialog(actor, async weaponData => {
+          diceOptions.attack = { value: weaponData.attack, type: attackRoll };
+          await actor.rollDice(item.name, diceOptions);
+        }).render(true);
+      } else {
+        const attack = Object.values(item.system.weaponItems).reduce((acc, v) => acc + v.system.attack, 0);
+        diceOptions.attack = { value: attack, type: attackRoll };
+        await actor.rollDice(item.name, diceOptions);
       }
-    }
+    };
 
     const hasStealthTarget = targets.some(target => target.actor?.system.conditions.stealth?.active);
 
@@ -734,38 +647,22 @@ async function chatListeners(html) {
 
     let targets = Array.from(game.user.targets || []);
     if (item.system.getTarget) {
-      if (targets.length > 0) {
-        targeting(targets, actor);
-      } else {
+      if (targets.length === 0) {
         ui.notifications.info(`${game.i18n.localize("DX3rd.SelectTarget")}`);
         return;
       }
     }
 
-    const runAction = async () => { 
-      Hooks.call("setActorCost", actor, item.id, "encroachment", encroach);
-
-      usingEffect(item);
-  
-      Hooks.call("updateActorCost", actor, item.id, "target");
-      
-      if (rollType === "-") {
-        runningMacro(item.system.macro, actor, item);
-        Hooks.call("updateActorCost", actor, item.id, "roll");
-      } else {
-        const diceOptions = {
-          key: item.id,
-          rollType: rollType,
-          spelltype: spellType,
-          invoke: invoke,
-          evocation: evocation,
-          macro: macroName,
-          item: item,
-        };
-  
-        await actor._onSpellRoll(diceOptions);
-      }
-    }
+    const runAction = async () => {
+      const action = ActionCost.create(actor, "encroachment", encroach, async () => {
+        ActionCost.assertAvailable([item]);
+        if (item.system.getTarget) await targeting(targets, actor);
+        await usingEffect(item);
+        if (rollType === "-") await runningMacro(item.system.macro, actor, item);
+      });
+      if (rollType === "-") return ActionCost.confirmWithoutRoll(action, item.name);
+      await actor._onSpellRoll({ action, rollType, spelltype: spellType, invoke, evocation, macro: macroName, item });
+    };
 
     const hasStealthTarget = targets.some(target => target.actor?.system.conditions.stealth?.active);
 
@@ -832,38 +729,7 @@ async function chatListeners(html) {
     const rollType = item.system.roll;
     const attackRoll = item.system.attackRoll;
 
-    let hp = item.system.hp.value;
-    if (Number.isNumeric(hp))
-      hp = Number(hp);
-    else {
-      let roll = new Roll(hp);
-      await roll.roll({ async: true });
-
-      let rollData = await roll.render();
-      let chatData = {
-        speaker: ChatMessage.getSpeaker({ actor: actor }),
-      }
-
-      chatData.content = `
-        <div class="dx3rd-roll" data-actor-id=${actor.id}>
-          <h2 class="header"><div class="title">${item.name}: HP -${roll.total}</div></h2>
-          ${rollData}
-        </div>
-      `;
-      chatData.type = CONST.CHAT_MESSAGE_TYPES.ROLL;
-      chatData.sound = CONFIG.sounds.dice;
-      chatData.roll = roll;
-      
-      let rollMode = game.settings.get("core", "rollMode");
-      ChatMessage.create(chatData, { rollMode });
-
-      hp = roll.total;
-      console.log(actor.system.attributes.hp.value - hp < 0);
-      if (actor.system.attributes.hp.value - hp < 0) {
-        ui.notifications.info(`Do not use this psionic: ${item.name}`);
-        return;
-      }
-    }
+    const hp = item.system.hp.value;
 
     let mainStat = ["body", "sense", "mind", "social"];
     if (mainStat.includes(skill)) {
@@ -886,50 +752,30 @@ async function chatListeners(html) {
 
     let targets = Array.from(game.user.targets || []);
     if (item.system.getTarget) {
-      if (targets.length > 0)
-        targeting(targets, actor);
-      else {
+      if (targets.length === 0) {
         ui.notifications.info(`${game.i18n.localize("DX3rd.SelectTarget")}`);
         return;
       }
     }
 
-    const runAction = async () => { 
-      Hooks.call("setActorCost", actor, item.id, "hp", hp);
-
-      usingEffect(item);
-      runningMacro(item.system.macro, actor, item);
-      if (item.system.effect.disable != "notCheck") {
-        for (let target of targets.map((t) => t.actor))
-          await item.applyTarget(target);
-      }
-  
-      Hooks.call("updateActorCost", actor, item.id, "target");
-      
-      if (rollType === "-")
-        Hooks.call("updateActorCost", actor, item.id, "roll");
-      else {
-        const diceOptions = {
-          key: item.id,
-          rollType: rollType,
-          base: base,
-          skill: skill,
-        };  
-  
-        if (attackRoll == "-") {
-          await actor.rollDice(item.name, diceOptions);
-        } else {
-          let confirm = async (weaponData) => {
-            diceOptions["attack"] = {
-              value: weaponData.attack,
-              type: item.system.attackRoll,
-            };
-            await actor.rollDice(item.name, diceOptions);
-          };
-          new WeaponDialog(actor, confirm).render(true);
+    const runAction = async () => {
+      const action = ActionCost.create(actor, "hp", hp, async () => {
+        ActionCost.assertAvailable([item]);
+        if (item.system.getTarget) await targeting(targets, actor);
+        await usingEffect(item);
+        await runningMacro(item.system.macro, actor, item);
+        if (item.system.effect.disable !== "notCheck") {
+          for (const target of targets) await item.applyTarget(target.actor);
         }
-      }
-    }
+      });
+      if (rollType === "-") return ActionCost.confirmWithoutRoll(action, item.name);
+      const diceOptions = { action, rollType, base, skill, actionTargets: targets };
+      if (attackRoll === "-") return actor.rollDice(item.name, diceOptions);
+      new WeaponDialog(actor, async weaponData => {
+        diceOptions.attack = { value: weaponData.attack, type: attackRoll };
+        await actor.rollDice(item.name, diceOptions);
+      }).render(true);
+    };
 
     const hasStealthTarget = targets.some(target => target.actor?.system.conditions.stealth?.active);
     if (hasStealthTarget) {
