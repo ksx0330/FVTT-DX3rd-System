@@ -31,7 +31,7 @@ export class DisableHooks {
 
     }
 
-    static async disableTalents(actor, active, used) {
+    static async disableTalents(actor, active, used = []) {
         for (let item of actor.items) {
             let updates = {};
             if (item.system.active != undefined)
