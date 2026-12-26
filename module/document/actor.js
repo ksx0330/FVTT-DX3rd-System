@@ -851,13 +851,25 @@ export class DX3rdActor extends Actor {
   }
 
   async rollDice(title, diceOptions) {
-    // diceOptions에 기본값이 없는 경우 처리
-    if (!diceOptions.dice || !diceOptions.critical || !diceOptions.add) {
-      let { dice, add, critical } = this._getDiceData(diceOptions);
-      diceOptions.dice = dice;
-      diceOptions.add = add;
-      diceOptions.critical = critical;
+    const readNumber = (value, fallback, isValid = Number.isFinite) => {
+      if (typeof value !== "number" && typeof value !== "string") return fallback;
+      if (typeof value === "string" && value.trim() === "") return fallback;
+      const number = Number(value);
+      return Number.isFinite(number) && isValid(number) ? number : fallback;
+    };
+    const validDice = value => Number.isInteger(value) && value >= 0;
+    const validCritical = value => Number.isInteger(value) && value >= 2;
+
+    let dice = readNumber(diceOptions.dice, undefined, validDice);
+    let critical = readNumber(diceOptions.critical, undefined, validCritical);
+    let add = readNumber(diceOptions.add, undefined);
+    if (dice === undefined || critical === undefined || add === undefined) {
+      const defaults = this._getDiceData(diceOptions);
+      dice = dice ?? defaults.dice;
+      critical = critical ?? defaults.critical;
+      add = add ?? defaults.add;
     }
+    Object.assign(diceOptions, { dice, critical, add });
 
     // 현재 선택된 타겟들 가져오기
     const selectedTargets = Array.from(game.user.targets || []);
@@ -929,9 +941,9 @@ export class DX3rdActor extends Actor {
     // updateOptions 함수에서 다이얼로그 입력값을 diceOptions에 반영
     let updateOptions = () => {
       // NaN 처리 및 값 반영
-      diceOptions.dice = Number($("#roll-dice").val()) || diceOptions.dice;
-      diceOptions.critical = Number($("#roll-critical").val()) || diceOptions.critical;
-      diceOptions.add = Number($("#roll-add").val()) || diceOptions.add;
+      diceOptions.dice = readNumber($("#roll-dice").val(), diceOptions.dice, validDice);
+      diceOptions.critical = readNumber($("#roll-critical").val(), diceOptions.critical, validCritical);
+      diceOptions.add = readNumber($("#roll-add").val(), diceOptions.add);
 
       diceOptions.fearChecked = $("#fear").is(":checked");  // fear 체크 상태 저장
       if (diceOptions.fearChecked) {
